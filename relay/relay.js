@@ -12,7 +12,7 @@ const fs = require('fs');
 const net = require('net');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const { randomUUID } = require('crypto');
 
 const DIR = process.env.CLAUDE_RELAY_DIR || path.join(os.homedir(), '.claude-relay');
@@ -32,7 +32,18 @@ const parse = (s) => { try { return JSON.parse(s); } catch { return null; } };
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const rm = (f) => { try { fs.unlinkSync(f); } catch { /* 이미 없음 */ } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const holderOf = (sid) => { const r = readJson(file(sid, 'json')); return r && alive(r.pid) ? r : null; };
+// PID 는 컨테이너가 다시 뜨면 다른 프로세스가 쓸 수 있다. 부팅과 시작 시각까지 같아야 같은 프로세스다.
+const BOOT = (() => { try { return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(); } catch { return ''; } })();
+function startOf(pid) {
+	try {
+		if (process.platform !== 'linux') return execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { PATH: process.env.PATH, LC_ALL: 'C', TZ: 'UTC' }, stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
+		const stat = fs.readFileSync(`/proc/${pid}/stat`, 'latin1'); // 이름에 공백과 괄호가 있을 수 있어 마지막 괄호 뒤부터 센다
+		return `${BOOT}:${stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]}`;
+	} catch { return null; }
+}
+// 0.4.0 이 띄운 데몬의 기록에는 시작 시각이 없다. 그때는 PID 만 본다.
+const same = (pid, started) => alive(pid) && (!started || startOf(pid) === started);
+const holderOf = (sid) => { const r = readJson(file(sid, 'json')); return r && same(r.pid, r.started) ? r : null; };
 
 function eachLine(stream, fn) {
 	let rest = '';
@@ -57,9 +68,11 @@ const has = (args, name) => args.some((a) => a === name || a.startsWith(`${name}
 // relay 밖(예: tmux 의 claude)에서 열려 있는 대화들.
 function openChats() {
 	const own = new Set(list().map((r) => r.claude));
+	const left = records(); // relay 가 띄웠다가 비정상 종료된 claude 도 등록 파일을 남긴다
+	const gone = (s) => left.some((r) => r.claude === s.pid && r.procStart && r.procStart === s.procStart && !same(r.claude, r.claudeStarted));
 	let names = [];
 	try { names = fs.readdirSync(path.join(CLAUDE_HOME, 'sessions')); } catch { return []; }
-	return names.filter((n) => n.endsWith('.json')).map((n) => readJson(path.join(CLAUDE_HOME, 'sessions', n))).filter((r) => r && r.sessionId && r.pid && alive(r.pid) && !own.has(r.pid));
+	return names.filter((n) => n.endsWith('.json')).map((n) => readJson(path.join(CLAUDE_HOME, 'sessions', n))).filter((r) => r && r.sessionId && r.pid && alive(r.pid) && !own.has(r.pid) && !gone(r));
 }
 const openedOutside = (sid) => openChats().find((r) => r.sessionId === sid)?.pid || null;
 
@@ -134,6 +147,8 @@ function hold(sid) {
 	const env = { ...process.env };
 	const p = spawn(bin, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
 	log('claude', p.pid, cwd);
+	const started = startOf(process.pid), claudeStarted = p.pid ? startOf(p.pid) : null;
+	let procStart; // claude 가 등록 파일에 적은 값. 뜻은 모르고 같은지만 본다
 
 	let key = sid; // /clear 뒤에는 새 id
 	const clients = new Set(); // 붙어 있는 화면들. 나중에 붙은 것이 뒤에 온다
@@ -141,6 +156,7 @@ function hold(sid) {
 	let initId = null; // claude 에게 보낸 첫 initialize
 	let initAnswer = null;
 	let systemInit = null;
+	let mode = null; // 지금의 권한 모드
 	let running = false;
 	let used = false; // 메시지를 하나라도 받았나
 	let phone = false; // Remote Control 이 켜져 있나
@@ -152,8 +168,9 @@ function hold(sid) {
 
 	const panels = () => [...clients].filter((c) => c.kind === 'panel');
 	const record = () => {
+		procStart ||= readJson(path.join(CLAUDE_HOME, 'sessions', `${p.pid}.json`))?.procStart;
 		const tmp = file(key, 'json.tmp');
-		fs.writeFileSync(tmp, JSON.stringify({ sid: key, pid: process.pid, claude: p.pid, cwd, panels: panels().length, terminals: clients.size - panels().length, running, waiting: [...pending.values()].some((q) => q.person), phone, at: Date.now() }), { mode: 0o600 });
+		fs.writeFileSync(tmp, JSON.stringify({ sid: key, pid: process.pid, started, claude: p.pid, claudeStarted, procStart, cwd, panels: panels().length, terminals: clients.size - panels().length, running, waiting: [...pending.values()].some((q) => q.person), phone, at: Date.now() }), { mode: 0o600 });
 		fs.renameSync(tmp, file(key, 'json'));
 	};
 	const toAll = (line, except) => { for (const c of clients) if (c.ready && c !== except) c.write(`${line}\n`); };
@@ -172,6 +189,8 @@ function hold(sid) {
 		const m = parse(line);
 		if (!m) return toAll(line);
 		const now = Date.now();
+		// 모드는 어느 화면에서 어떻게 바꿔도(승인하며 바꾼 것도) system 메시지로 온다
+		if (m.type === 'system' && typeof m.permissionMode === 'string') mode = m.permissionMode;
 		if (m.type === 'control_request') {
 			const r = { line, at: now, person: FOR_A_PERSON.has((m.request || {}).subtype) };
 			pending.set(m.request_id, r);
@@ -181,7 +200,7 @@ function hold(sid) {
 		}
 		if (m.type === 'control_response' && m.response) { // 물어본 화면에만, 그 화면이 쓴 id 로 돌려준다
 			const a = asked.get(m.response.request_id);
-			if (m.response.request_id === initId) initAnswer = JSON.parse(line);
+			if (m.response.request_id === initId) { initAnswer = JSON.parse(line); record(); }
 			if (!a) return;
 			asked.delete(m.response.request_id);
 			if (a.q.subtype === 'remote_control') { phone = m.response.subtype === 'success' && !!a.q.enabled; record(); }
@@ -262,14 +281,15 @@ function hold(sid) {
 			if (!used && !clients.size && !has(args, '--resume')) end('빈 대화'); // 확장이 미리 띄워 두고 안 쓴 것
 		});
 	};
-	// 돌고 있는 대화에 새 화면이 붙었다. claude 는 initialize 를 한 번만 받으므로 처음 답을 다시 주고, 놓친 것을 잇는다.
+	// 돌고 있는 대화에 새 화면이 붙었다. claude 는 initialize 를 한 번만 받으므로 처음 답을 다시 주고(권한 모드는 지금 것으로), 놓친 것을 잇는다.
 	const welcome = async (s, id, cameAt) => {
 		while (!initAnswer) await sleep(50);
 		if (!clients.has(s)) return;
 		const a = JSON.parse(JSON.stringify(initAnswer));
 		a.response.request_id = id;
+		if (mode && a.response.response) a.response.response.current_permission_mode = mode;
 		s.write(`${JSON.stringify(a)}\n`);
-		if (running && systemInit) s.write(`${systemInit}\n`);
+		if (running && systemInit) s.write(`${JSON.stringify({ ...JSON.parse(systemInit), ...(mode && { permissionMode: mode }) })}\n`);
 		for (const [t, l] of recent) if (t > cameAt - RACE_MS) s.write(`${l}\n`);
 		for (const l of partial) s.write(`${l}\n`);
 		s.ready = true;
@@ -298,11 +318,12 @@ function hold(sid) {
 }
 
 // ── 관리 명령 ─────────────────────────────────────────────────────────────
-function list() {
+function records() {
 	let names = [];
 	try { names = fs.readdirSync(RUN).filter((n) => n.endsWith('.json')); } catch { /* 없음 */ }
-	return names.map((n) => holderOf(n.slice(0, -5))).filter(Boolean);
+	return names.map((n) => readJson(path.join(RUN, n))).filter(Boolean);
 }
+const list = () => records().filter((r) => same(r.pid, r.started));
 async function stop(sid) {
 	const r = holderOf(sid);
 	if (!r) return false;

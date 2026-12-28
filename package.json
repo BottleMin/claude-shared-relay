@@ -2,7 +2,7 @@
   "name": "claude-shared-relay",
   "displayName": "Claude Shared Relay (Unofficial)",
   "description": "Keep Claude Code conversations running after VS Code closes, and share one live conversation between the official extension and a terminal. Not affiliated with Anthropic.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "publisher": "bottlemin",
   "license": "MIT",
   "repository": {
