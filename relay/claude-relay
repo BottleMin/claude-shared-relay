@@ -5,5 +5,16 @@ node=${CLAUDE_RELAY_NODE:-$(command -v node 2>/dev/null)}
 # PATH 에 node 가 없으면 VS Code Server 에 들어 있는 node 를 쓴다. 확장이 그 경로를 적어 둔다.
 [ -n "$node" ] || { read -r node < "$dir/node-path"; [ -x "$node" ] || node=; } 2>/dev/null
 [ -n "$node" ] || node=$(ls -t "$HOME"/.vscode-server/cli/servers/*/server/node "$HOME"/.vscode-server/bin/*/node 2>/dev/null | head -n 1)
+# 공식 claude 를 연다. 이 셸이 그대로 claude 가 되므로 Ctrl+Z 같은 터미널 동작이 달라지지 않는다.
+if [ "$1" = claude ]; then
+  shift
+  bin=$(command -v claude) || read -r bin < "${CLAUDE_RELAY_DIR:-$HOME/.claude-relay}/claude-path"
+  if [ -n "$node" ] && [ -t 0 ] && [ -t 1 ]; then
+    args=$("$node" "$dir/relay.js" prepare $$ "$@"); code=$?
+    [ $code -ne 3 ] || exit 1
+    [ $code -ne 0 ] || eval "set -- $args" # relay 가 고장 나도 claude 는 열린다
+  fi
+  exec "$bin" "$@"
+fi
 [ -n "$node" ] || { echo "claude-relay: node 18+ 를 찾지 못했습니다. CLAUDE_RELAY_NODE 로 경로를 지정하세요." >&2; exit 1; }
 exec "$node" "$dir/relay.js" "$@"
