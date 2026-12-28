@@ -13,7 +13,9 @@ Tested on 2026-12-28 on Linux x86-64 with Claude Code 2.1.358 (program and offic
 | Permission request while the window was closed | It stayed open, came up again in the new window with the same id, and ran after approval |
 | Two screens | Messages and answers reached both. A request appeared on both, closed on one when the other answered, and a late answer was ignored |
 | Interrupt, rewind, fork, `/clear` | Worked, and reconnecting followed the new session id |
+| Permission mode changed, then reconnected | The new window is told the current mode, also in the middle of a task |
 | Conversation open elsewhere | Refused, no second process |
+| Relay killed and its process ids reused by other programs | The conversation opens again, and `stop` leaves the other program alone |
 | Unused conversations | Cleaned up |
 
 The user interface was driven separately with Playwright: the official extension's real panel in code-server, the terminal screen in tmux and in VS Code, and this extension from installation to turning it off. This covered killing the whole VS Code server during an answer and during a permission request, answering from either side, questions with several choices, pasted multi-line text, Korean text, restoring a previous wrapper setting, and Claude working normally after the relay was turned off. These scripts depend on a local setup and are not part of the repository.

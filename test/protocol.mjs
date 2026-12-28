@@ -88,5 +88,29 @@ check('다른 호출은 그대로 통과 (--version)', /Claude Code/.test(execFi
   const reg = path.join(process.env.HOME, '.claude/sessions', `${process.pid}.json`); fs.writeFileSync(reg, JSON.stringify({ pid: process.pid, sessionId: s1 }));
   const t = new Panel([`--resume=${s1}`]); await Promise.race([t.closed, sleep(5000)]); check('터미널에서 열린 대화는 거절 (이중 실행 방지)', /터미널/.test(t.err) && !rec(s1)); fs.unlinkSync(reg);
 }
+{ // 다시 붙은 창은 지금의 권한 모드를 안다
+  const h = new Panel(); const first = await h.ask({ subtype: 'initialize' }); h.say('SLOW mode'); await h.wait((m) => m.type === 'stream_event' && /part2 /.test(JSON.stringify(m))); const s3 = h.out.find((m) => m.type === 'system' && m.subtype === 'init').session_id;
+  await h.ask({ subtype: 'set_permission_mode', mode: 'acceptEdits' }); await sleep(300); await h.kill();
+  const k = new Panel([`--resume=${s3}`]); const again = await k.ask({ subtype: 'initialize' }); const replayed = await k.wait((m) => m.type === 'system' && m.subtype === 'init', 3000);
+  check('재연결: 바뀐 권한 모드를 받음', first.response.current_permission_mode === 'default' && again.response.current_permission_mode === 'acceptEdits', again.response.current_permission_mode);
+  check('재연결: 작업 중에 다시 받는 init 도 지금 모드', replayed?.permissionMode === 'acceptEdits', replayed?.permissionMode); await k.kill();
+}
+
+{ // 컨테이너가 강제로 꺼진 뒤 남은 PID 를 다른 프로세스가 쓰는 경우
+  const g = new Panel(); await g.ask({ subtype: 'initialize' }); g.say('before crash'); await g.wait((m) => m.type === 'result'); await sleep(300); const s4 = g.out.find((m) => m.type === 'system' && m.subtype === 'init').session_id; const old = rec(s4);
+  process.kill(old.pid, 'SIGKILL'); process.kill(old.claude, 'SIGKILL'); await g.closed; await sleep(1100); // macOS 의 ps 는 시작 시각을 초 단위로만 준다
+  const other = spawn('sleep', ['60']), sessions = path.join(process.env.HOME, '.claude/sessions'), f = path.join(run, `${s4}.json`);
+  const reuse = (r) => fs.writeFileSync(f, JSON.stringify({ ...r, pid: other.pid, claude: other.pid }));
+  // claude 가 남긴 등록 파일도 같은 PID 를 가리킨다
+  const reg = path.join(sessions, `${other.pid}.json`); fs.writeFileSync(reg, JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(sessions, `${old.claude}.json`), 'utf8')), pid: other.pid })); fs.rmSync(path.join(sessions, `${old.claude}.json`));
+  reuse(old); execFileSync(RELAY, ['stop', s4]); await sleep(200); check('PID 재사용: stop 이 무관한 프로세스를 끄지 않음', other.exitCode === null && other.signalCode === null);
+  if (other.signalCode === null) {
+    const n = new Panel([`--resume=${s4}`]); const i = await n.ask({ subtype: 'initialize' }, 10000); check('PID 재사용: 대화가 다시 열림', i?.subtype === 'success' && rec(s4)?.claude !== other.pid, n.err.slice(0, 120)); await n.kill();
+    execFileSync(RELAY, ['stop', s4]); fs.writeFileSync(reg, JSON.stringify({ pid: other.pid, sessionId: s4, procStart: 'another process' })); reuse(old);
+    const t = new Panel([`--resume=${s4}`]); await Promise.race([t.closed, sleep(5000)]); check('PID 재사용: 그 PID 의 진짜 claude 는 여전히 거절', /터미널/.test(t.err)); await t.kill();
+    const { started, ...v040 } = old; reuse(v040); check('0.4.0 이 남긴 기록은 PID 로만 판단', execFileSync(RELAY, ['list'], { encoding: 'utf8' }).includes(s4));
+  }
+  fs.rmSync(reg, { force: true }); fs.rmSync(f, { force: true }); other.kill();
+}
 execFileSync(RELAY, ['stop', '--all'], { stdio: 'inherit' }); check('stop --all 뒤 남은 프로세스 없음', !alive(pid));
 console.log(bad ? `\n실패 ${bad}개` : '\n모두 통과'); process.exit(bad ? 1 : 0);
