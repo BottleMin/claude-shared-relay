@@ -10,6 +10,16 @@ const bin = process.env.CLAUDE_BIN || find('claude');
 if (!bin) { console.error('claude 를 찾지 못했습니다. npm install -g @anthropic-ai/claude-code 로 설치하거나 CLAUDE_BIN 을 지정하세요.'); process.exit(1); }
 if (!find('tmux')) { console.error('tmux 를 찾지 못했습니다. tmux 로 넘기는 시험에 필요합니다.'); process.exit(1); }
 
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+// 이 시험의 tmux 창과, 그 안팎에서 아직 돌고 있는 claude
+function started(env) {
+	let panes = [], names = [];
+	const sessions = path.join(env.HOME, '.claude/sessions');
+	try { panes = execFileSync('tmux', ['list-panes', '-a', '-F', '#{pane_pid}'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim().split('\n'); } catch { /* tmux 를 안 씀 */ }
+	try { names = fs.readdirSync(sessions).filter((n) => n.endsWith('.json')).map((n) => n.slice(0, -5)); } catch { /* 없음 */ }
+	return [...panes, ...names].map(Number).filter((pid) => pid > 1 && alive(pid));
+}
+
 async function run(name, port, more) {
 	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-test-'));
 	for (const d of ['home', 'ws']) fs.mkdirSync(path.join(tmp, d));
@@ -22,7 +32,11 @@ async function run(name, port, more) {
 	const code = await new Promise((r) => { const p = spawn(process.execPath, [path.join(here, name)], { env }); for (const s of [p.stdout, p.stderr]) s.on('data', (d) => { out += d; }); p.on('close', r); });
 	console.log(`── ${name}\n${out}`);
 	try { execFileSync(path.join(here, '../relay/claude-relay'), ['stop', '--all'], { env }); } catch { /* 이미 끝남 */ }
+	const left = started(env);
 	try { execFileSync('tmux', ['kill-server'], { env, stdio: 'ignore' }); } catch { /* 이미 끝남 */ }
+	for (const until = Date.now() + 15000; left.some(alive) && Date.now() < until;) await new Promise((r) => setTimeout(r, 100)); // 끝나면서 파일을 더 쓴다
+	const stuck = left.filter(alive);
+	if (stuck.length) throw new Error(`${name}: 끝나지 않은 프로세스 ${stuck.join(', ')}`);
 	api.kill();
 	fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 	return code;
