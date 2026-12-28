@@ -1,31 +1,7 @@
 // 확장이 claude 를 띄우는 방식 그대로 relay 를 실행해 실제 claude 와 시험한다.
 import { spawn, execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import fs from 'node:fs'; import path from 'node:path';
-const RELAY = path.resolve(import.meta.dirname, '../relay/claude-relay'), CLAUDE = process.env.CLAUDE_BIN, CWD = process.env.TEST_CWD;
-// 새 HOME 이면 가짜 키를 승인해 둔다. 이미 쓰는 HOME 은 건드리지 않는다.
-const conf = path.join(process.env.HOME, '.claude.json');
-if (!fs.existsSync(conf)) fs.writeFileSync(conf, JSON.stringify({ hasCompletedOnboarding: true, customApiKeyResponses: { approved: [process.env.ANTHROPIC_API_KEY.slice(-20)], rejected: [] } }));
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const alive = (p) => { try { process.kill(p, 0); return true; } catch { return false; } };
-const run = path.join(process.env.CLAUDE_RELAY_DIR, 'run');
-const rec = (sid) => { try { return JSON.parse(fs.readFileSync(path.join(run, `${sid}.json`), 'utf8')); } catch { return null; } };
-let bad = 0; const check = (name, ok, more = '') => { if (!ok) bad++; console.log(`${ok ? '통과' : '실패'}  ${name}${more ? `  (${more})` : ''}`); };
-class Panel {
-  constructor(extra = [], mode = 'default') {
-    this.out = []; this.err = '';
-    this.p = spawn(RELAY, [CLAUDE, '--output-format', 'stream-json', '--verbose', '--input-format', 'stream-json', '--permission-prompt-tool=stdio', '--setting-sources=user,project,local', `--permission-mode=${mode}`, '--include-partial-messages', '--replay-user-messages', ...extra], { cwd: CWD, env: { ...process.env, CLAUDE_CODE_ENTRYPOINT: 'claude-vscode' } });
-    let rest = ''; this.p.stdout.on('data', (d) => { rest += d; let i; while ((i = rest.indexOf('\n')) >= 0) { try { this.out.push(JSON.parse(rest.slice(0, i))); } catch { console.log('?', rest.slice(0, 200)); } rest = rest.slice(i + 1); } });
-    this.p.stderr.on('data', (d) => { this.err += d; }); this.closed = new Promise((r) => this.p.on('exit', r));
-  }
-  w(o) { this.p.stdin.write(JSON.stringify(o) + '\n'); }
-  async wait(f, ms = 25000) { for (const t = Date.now() + ms; Date.now() < t;) { const m = this.out.find(f); if (m) return m; await sleep(40); } return null; }
-  async ask(request, ms) { const id = randomUUID().slice(0, 8); this.w({ type: 'control_request', request_id: id, request }); return (await this.wait((m) => m.type === 'control_response' && m.response.request_id === id, ms))?.response; }
-  say(text) { this.w({ type: 'user', session_id: '', parent_tool_use_id: null, uuid: randomUUID(), message: { role: 'user', content: [{ type: 'text', text }] } }); }
-  text() { return this.out.filter((m) => m.type === 'assistant').flatMap((m) => m.message.content).map((c) => c.text || '').join('|'); }
-  async kill() { this.p.kill('SIGKILL'); await this.closed; }
-}
-const disk = (sid) => { const root = path.join(process.env.HOME, '.claude/projects'); for (const d of fs.readdirSync(root)) { const f = path.join(root, d, `${sid}.jsonl`); if (fs.existsSync(f)) return fs.readFileSync(f, 'utf8'); } return ''; };
+import { RELAY, CLAUDE, CWD, Panel, alive, check, disk, failed, rec, run, sleep } from './panel.mjs';
 
 let a = new Panel(); const i1 = await a.ask({ subtype: 'initialize' });
 check('새 대화 시작 (initialize)', i1?.subtype === 'success', a.err.slice(0, 200));
@@ -86,7 +62,7 @@ check('다른 호출은 그대로 통과 (--version)', /Claude Code/.test(execFi
   const s2 = rw.out.findLast((m) => m.type === 'system' && m.subtype === 'init')?.session_id; await rw.kill();
   const cl = new Panel([`--resume=${s2}`]); await cl.ask({ subtype: 'initialize' }); check('/clear: 새 id로 이어지고 재연결됨', s2 !== s1 && rec(s2)?.claude === cp && !rec(s1), `${s1.slice(0, 8)} → ${s2?.slice(0, 8)}`); await cl.kill();
   const reg = path.join(process.env.HOME, '.claude/sessions', `${process.pid}.json`); fs.writeFileSync(reg, JSON.stringify({ pid: process.pid, sessionId: s1 }));
-  const t = new Panel([`--resume=${s1}`]); await Promise.race([t.closed, sleep(5000)]); check('터미널에서 열린 대화는 거절 (이중 실행 방지)', /터미널/.test(t.err) && !rec(s1)); fs.unlinkSync(reg);
+  const t = new Panel([`--resume=${s1}`]); await Promise.race([t.closed, sleep(5000)]); check('모르는 claude 가 연 대화는 거절 (이중 실행 방지)', /다른 claude\(프로세스/.test(t.err) && !rec(s1)); fs.unlinkSync(reg);
 }
 { // 다시 붙은 창은 지금의 권한 모드를 안다
   const h = new Panel(); const first = await h.ask({ subtype: 'initialize' }); h.say('SLOW mode'); await h.wait((m) => m.type === 'stream_event' && /part2 /.test(JSON.stringify(m))); const s3 = h.out.find((m) => m.type === 'system' && m.subtype === 'init').session_id;
@@ -107,10 +83,10 @@ check('다른 호출은 그대로 통과 (--version)', /Claude Code/.test(execFi
   if (other.signalCode === null) {
     const n = new Panel([`--resume=${s4}`]); const i = await n.ask({ subtype: 'initialize' }, 10000); check('PID 재사용: 대화가 다시 열림', i?.subtype === 'success' && rec(s4)?.claude !== other.pid, n.err.slice(0, 120)); await n.kill();
     execFileSync(RELAY, ['stop', s4]); fs.writeFileSync(reg, JSON.stringify({ pid: other.pid, sessionId: s4, procStart: 'another process' })); reuse(old);
-    const t = new Panel([`--resume=${s4}`]); await Promise.race([t.closed, sleep(5000)]); check('PID 재사용: 그 PID 의 진짜 claude 는 여전히 거절', /터미널/.test(t.err)); await t.kill();
+    const t = new Panel([`--resume=${s4}`]); await Promise.race([t.closed, sleep(5000)]); check('PID 재사용: 그 PID 의 진짜 claude 는 여전히 거절', /다른 claude\(프로세스/.test(t.err)); await t.kill();
     const { started, ...v040 } = old; reuse(v040); check('0.4.0 이 남긴 기록은 PID 로만 판단', execFileSync(RELAY, ['list'], { encoding: 'utf8' }).includes(s4));
   }
   fs.rmSync(reg, { force: true }); fs.rmSync(f, { force: true }); other.kill();
 }
 execFileSync(RELAY, ['stop', '--all'], { stdio: 'inherit' }); check('stop --all 뒤 남은 프로세스 없음', !alive(pid));
-console.log(bad ? `\n실패 ${bad}개` : '\n모두 통과'); process.exit(bad ? 1 : 0);
+process.exit(failed() ? 1 : 0);

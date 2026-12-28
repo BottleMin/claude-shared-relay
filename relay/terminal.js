@@ -5,6 +5,7 @@ const os = require('os');
 const path = require('path');
 const readline = require('readline');
 const { randomUUID } = require('crypto');
+const tmux = require('./tmux.js');
 
 const BASE = ['--output-format', 'stream-json', '--verbose', '--input-format', 'stream-json', '--permission-prompt-tool=stdio',
 	'--setting-sources=user,project,local', '--include-partial-messages', '--replay-user-messages'];
@@ -44,10 +45,8 @@ async function main(mode, arg, r) {
 	fs.mkdirSync(r.RUN, { recursive: true, mode: 0o700 });
 	const target = mode === 'new' ? { sid: randomUUID(), fresh: true } : await choose(arg, r);
 	if (!target) return;
-	if (!r.list().some((x) => x.sid === target.sid)) {
-		const pid = r.openedOutside(target.sid);
-		if (pid) { console.error(`이 대화는 다른 claude(프로세스 ${pid})에서 열려 있습니다. 거기서 /exit 로 끝낸 뒤 다시 여세요.`); process.exit(1); }
-	}
+	const inTmux = tmux.handed().find((x) => x.sid === target.sid);
+	if (inTmux) process.exit(tmux.show(inTmux));
 	await new Screen(target, r).open();
 }
 
@@ -90,7 +89,7 @@ function readHead(file, bytes = 256 * 1024) {
 }
 
 async function choose(arg, r) {
-	const running = r.list();
+	const running = [...r.list(), ...tmux.handed()];
 	const files = transcripts(r.CLAUDE_HOME);
 	if (arg) {
 		const hit = [...new Set([...running, ...files].filter((x) => x.sid.startsWith(arg)).map((x) => x.sid))];

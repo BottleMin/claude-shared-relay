@@ -3,6 +3,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { spawnSync } = require('child_process');
 const { list, openChats, RUN, DIR } = require('./relay.js');
 
 const TESTED = '2.1.358'; // 시험한 Claude Code 확장 버전
@@ -40,6 +41,7 @@ function doctor(argv) {
 		relay_extension: extension(path.join(root, 'extensions'), 'bottlemin.claude-shared-relay'),
 		relay: !wrapper ? 'off' : wrapper === ours ? 'on' : 'other', wrapper: wrapper || null,
 		socket_folder_private: isPrivate,
+		tmux: spawnSync('tmux', ['-V'], { encoding: 'utf8' }).stdout?.trim() || null,
 		relay_chats: running.length, relay_chats_busy: running.filter((x) => x.running || x.waiting).length,
 		other_claude_chats: openChats().length,
 	};
@@ -53,6 +55,7 @@ function doctor(argv) {
 	else if (compare(official, TESTED) !== 0) say('claude_extension_version', false, `Tested with ${TESTED}. Other versions may behave differently.`);
 	if (r.relay === 'other') say('wrapper', false, 'Another process wrapper is configured. Turning the relay on asks before replacing it, and turning it off restores it.');
 	if (isPrivate === false) say('socket_folder', true, `${RUN} must belong to you and be closed to others (chmod 700).`);
+	if (!r.tmux) say('tmux', false, 'tmux was not found. Conversations keep running in the relay after VS Code closes, but do not move to the regular claude.');
 	if (r.other_claude_chats) say('other_claude_chats', false, 'Claude Code conversations are open outside the relay. They keep running, but can only join it after they are closed.');
 	return { ready: !problems.some((p) => p.blocks), ...r, problems };
 }

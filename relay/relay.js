@@ -5,7 +5,7 @@
 //   터미널 ────────── terminal.js ───────┼─ Unix socket ── relay.js hold ── stdio ── claude
 //
 //   wrapper  확장이 claude 대신 실행한다. 창이 닫히면 같이 끝난다.
-//   hold     대화마다 하나. claude 를 소유하고, 창이 없어도 계속 돈다.
+//   hold     대화마다 하나. claude 를 소유하고, 창이 없어도 계속 돈다. 할 일이 끝나면 tmux 로 넘긴다 (tmux.js).
 //
 // 재연결 방식은 Agent View 의 tools/remote-holder.js (MIT, (c) 2026 Tuscheteam) 를 참고했다.
 const fs = require('fs');
@@ -20,8 +20,10 @@ const RUN = path.join(DIR, 'run');
 const CLAUDE_HOME = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 const IDLE_MS = Number(process.env.CLAUDE_RELAY_IDLE_HOURS || 24) * 3600e3; // 0: 끝내지 않음
 const ORPHAN_REQUEST_MS = Number(process.env.CLAUDE_RELAY_ORPHAN_MS || 30000);
+const TMUX_MS = Number(process.env.CLAUDE_RELAY_TMUX_SECONDS || 60) * 1000; // 새로 고침이나 잠깐 끊긴 것이면 그 안에 돌아온다
 const START_MS = 30000;
 const RACE_MS = 1500;
+const SETTLE_MS = 500; // 답변이 끝나고 곧바로 다음 일을 시작하기도 한다
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 // 사람이 답해야 하는 요청. 창이 없으면 다음 창(또는 휴대폰)이 답할 때까지 기다린다.
 const FOR_A_PERSON = new Set(['can_use_tool', 'request_user_dialog', 'elicitation']);
@@ -63,9 +65,10 @@ function option(args, name) {
 	}
 	return undefined;
 }
+const options = (args, name) => args.flatMap((a, i) => (a === name ? [args[i + 1]] : a.startsWith(`${name}=`) ? [a.slice(name.length + 1)] : []));
 const has = (args, name) => args.some((a) => a === name || a.startsWith(`${name}=`));
 
-// relay 밖(예: tmux 의 claude)에서 열려 있는 대화들.
+// relay 밖(예: 터미널의 claude)에서 열려 있는 대화들.
 function openChats() {
 	const own = new Set(list().map((r) => r.claude));
 	const left = records(); // relay 가 띄웠다가 비정상 종료된 claude 도 등록 파일을 남긴다
@@ -74,7 +77,6 @@ function openChats() {
 	try { names = fs.readdirSync(path.join(CLAUDE_HOME, 'sessions')); } catch { return []; }
 	return names.filter((n) => n.endsWith('.json')).map((n) => readJson(path.join(CLAUDE_HOME, 'sessions', n))).filter((r) => r && r.sessionId && r.pid && alive(r.pid) && !own.has(r.pid) && !gone(r));
 }
-const openedOutside = (sid) => openChats().find((r) => r.sessionId === sid)?.pid || null;
 
 // ── wrapper ──────────────────────────────────────────────────────────────
 async function wrapper(argv) {
@@ -98,10 +100,6 @@ async function wrapper(argv) {
 
 	// 되감기는 같은 대화를 앞 지점부터 새 프로세스로 여는 것이라 기존 것을 끝내야 한다.
 	if (holderOf(sid) && has(args, '--resume-session-at')) await stop(sid);
-	if (!holderOf(sid)) {
-		const pid = openedOutside(sid);
-		if (pid) { console.error(`이 대화는 터미널(프로세스 ${pid})에서 열려 있습니다. 거기서 /exit 로 끝낸 뒤 다시 여세요.`); process.exit(1); }
-	}
 	const sock = await connect(sid, { bin, args, cwd: process.cwd() });
 	process.stdin.pipe(sock);
 	sock.pipe(process.stdout);
@@ -112,7 +110,7 @@ async function wrapper(argv) {
 }
 
 async function connect(sid, start) {
-	const until = Date.now() + START_MS;
+	let until = Date.now() + START_MS;
 	let started = false;
 	for (;;) {
 		const s = await new Promise((r) => { const c = net.connect(file(sid, 'sock')); c.once('connect', () => r(c)); c.once('error', () => r(null)); });
@@ -120,6 +118,10 @@ async function connect(sid, start) {
 		if (Date.now() > until) { console.error(`claude-relay: 시작하지 못했습니다. ${file(sid, 'log')} 를 확인하세요.`); process.exit(1); }
 		if (!started && !holderOf(sid)) {
 			started = true;
+			const { refused, from } = await require('./switch.js').takeBack(sid);
+			if (refused) { console.error(refused); process.exit(1); }
+			if (from) start = { ...start, fromCli: true };
+			until = Date.now() + START_MS;
 			let mine = false;
 			try { if (Date.now() - fs.statSync(file(sid, 'lock')).mtimeMs > START_MS) rm(file(sid, 'lock')); } catch { /* 없음 */ }
 			try { fs.closeSync(fs.openSync(file(sid, 'lock'), 'wx', 0o600)); mine = true; } catch { /* 다른 창이 시작하는 중 */ }
@@ -141,7 +143,7 @@ function detach(sid) {
 
 // ── hold ─────────────────────────────────────────────────────────────────
 function hold(sid) {
-	const { bin, args, cwd } = readJson(file(sid, 'start'));
+	const { bin, args, cwd, fromCli } = readJson(file(sid, 'start'));
 	rm(file(sid, 'start'));
 	const log = (...x) => console.log(new Date().toISOString(), ...x);
 	const env = { ...process.env };
@@ -160,7 +162,14 @@ function hold(sid) {
 	let running = false;
 	let used = false; // 메시지를 하나라도 받았나
 	let phone = false; // Remote Control 이 켜져 있나
+	let tasks = 0; // 백그라운드에서 도는 명령과 하위 에이전트
+	let moving = false; // tmux 로 넘기는 중
+	let leaving = false; // 새 화면을 더 받지 않고 끝내는 중
+	const wanting = new Set(); // 이 대화를 가져가려고 기다리는 터미널
+	const sockets = new Set();
+	const tmux = require('./tmux.js').available();
 	let lastActive = Date.now();
+	let lastOutput = 0;
 	let recent = []; // [시각, 줄] 새 화면이 기록을 읽는 사이에 나온 메시지
 	let partial = []; // 아직 끝나지 않은 답변 조각
 	const pending = new Map(); // claude 가 화면에 물어본 것
@@ -185,12 +194,13 @@ function hold(sid) {
 	};
 
 	eachLine(p.stdout, (line) => {
-		lastActive = Date.now();
+		lastActive = lastOutput = Date.now();
 		const m = parse(line);
 		if (!m) return toAll(line);
 		const now = Date.now();
 		// 모드는 어느 화면에서 어떻게 바꿔도(승인하며 바꾼 것도) system 메시지로 온다
 		if (m.type === 'system' && typeof m.permissionMode === 'string') mode = m.permissionMode;
+		if (m.type === 'system' && m.subtype === 'background_tasks_changed' && Array.isArray(m.tasks)) tasks = m.tasks.length;
 		if (m.type === 'control_request') {
 			const r = { line, at: now, person: FOR_A_PERSON.has((m.request || {}).subtype) };
 			pending.set(m.request_id, r);
@@ -225,14 +235,33 @@ function hold(sid) {
 	eachLine(p.stderr, (l) => { if (!l.includes('[DEBUG]')) log('stderr', l.slice(0, 500)); });
 	p.stdin.on('error', () => {});
 	p.on('error', (e) => { log(e.message); quit(1); });
-	p.on('exit', (c) => { log('claude ended', c); for (const s of clients) s.end(); setTimeout(quit, 200, 0); });
+	p.on('exit', (c) => { log('claude ended', c); for (const s of clients) s.end(); if (moving) toTmux().then(() => quit(0)); else setTimeout(quit, 200, 0); });
 	const quit = (c) => { for (const x of ['sock', 'json', 'lock']) rm(file(key, x)); process.exit(c); };
 	const end = (why) => { log('end:', why); p.stdin.end(); setTimeout(() => p.kill('SIGTERM'), 5000).unref(); setTimeout(() => p.kill('SIGKILL'), 12000).unref(); };
-	process.on('SIGTERM', () => end('stop'));
+	// 새 화면을 받지 않고 claude 를 끝낸 다음 tmux 에서 잇는다. 그동안 오는 화면은 이 프로세스가 끝나기를 기다렸다가 도로 가져간다.
+	const leave = (why) => { leaving = true; server.close(); rm(file(key, 'sock')); end(why); };
+	const move = () => { moving = true; leave('tmux'); };
+	// 지금 끝내면 잃을 일. 없으면 null
+	const busy = () => ([...pending.values()].some((q) => q.person) ? 'waiting' : running || pending.size ? 'running' : tasks ? 'tasks' : null);
+	const giveUp = setInterval(() => {
+		if (!wanting.size || leaving) return;
+		const state = busy() || (Date.now() - lastOutput < SETTLE_MS ? 'running' : 'released');
+		for (const s of wanting) if (s.state !== state) { s.state = state; s.write(`${JSON.stringify({ state })}\n`); }
+		if (state === 'released') { clearInterval(giveUp); leave('터미널에서 엶'); }
+	}, 100);
+	const toTmux = async () => {
+		const { transcripts, titleOf } = require('./terminal.js');
+		try {
+			const title = titleOf(transcripts(CLAUDE_HOME).find((f) => f.sid === key)?.file)?.slice(0, 20);
+			log('tmux', (await require('./tmux.js').handOver({ sid: key, bin, args, cwd, mode, title })) ? 'opened' : 'started, not confirmed');
+		} catch (e) { log(e.message); } // 답변은 이미 끝나 기록에 있다. claude --resume 으로 열 수 있다
+	};
+	process.on('SIGTERM', () => { moving = false; end('stop'); });
 	process.on('SIGHUP', () => {});
 
 	const meet = (s) => {
 		s.on('error', () => {});
+		sockets.add(s);
 		s.n = ++count;
 		s.kind = null; // 첫 줄로 안다
 		s.ready = false;
@@ -241,6 +270,8 @@ function hold(sid) {
 		eachLine(s, (line) => {
 			lastActive = Date.now();
 			const m = parse(line);
+			if (s.kind === 'release') return;
+			if (!s.kind && m && m.relay === 'release') { s.kind = 'release'; wanting.add(s); return; }
 			if (!s.kind) {
 				s.kind = m && m.relay === 'terminal' ? 'terminal' : 'panel';
 				clients.add(s);
@@ -274,6 +305,9 @@ function hold(sid) {
 			toClaude(line);
 		});
 		s.on('close', () => {
+			sockets.delete(s);
+			wanting.delete(s);
+			lastActive = Date.now();
 			if (!clients.delete(s)) return;
 			log('detached', s.kind, s.n, running ? 'running' : 'idle');
 			record();
@@ -313,6 +347,8 @@ function hold(sid) {
 			pending.delete(id);
 			toClaude({ type: 'control_response', response: { subtype: 'error', request_id: id, error: 'No VS Code window is connected right now.' } });
 		}
+		if (leaving) return;
+		if (tmux && !sockets.size && !phone && !busy() && now - lastActive > TMUX_MS) return used || fromCli ? move() : end('안 쓴 대화'); // 기록만 열어 본 것은 넘기지 않는다
 		if (IDLE_MS && !clients.size && !running && !phone && !pending.size && now - lastActive > IDLE_MS) end('idle');
 	}, 5000);
 }
@@ -332,19 +368,24 @@ async function stop(sid) {
 	return !holderOf(sid);
 }
 
-module.exports = { RUN, DIR, CLAUDE_HOME, list, stop, openChats };
+module.exports = { RUN, DIR, CLAUDE_HOME, UUID, list, stop, holderOf, openChats, eachLine, parse, file, option, options, has, readJson, rm, sleep, same, startOf };
 if (require.main === module) (async () => {
 	const [mode, arg] = process.argv.slice(2);
 	if (mode === 'detach') detach(arg);
 	else if (mode === 'hold') hold(arg);
+	else if (mode === 'tmux') require('./tmux.js').inside(arg);
+	else if (mode === 'prepare') { const s = require('./switch.js'); console.log((await s.prepare(Number(arg), process.argv.slice(4))).map(s.quote).join(' ')); process.exit(0); }
+	else if (mode === 'hook') { await require('./switch.js').hook(); process.exit(0); }
 	else if (mode === 'doctor') require('./doctor.js').main(process.argv.slice(3));
 	else if (mode === 'list') {
 		const all = list();
 		for (const r of all) console.log(`${r.sid}  ${r.waiting ? '승인 대기' : r.running ? '작업 중' : '쉬는 중'}  ${[r.panels && `VS Code ${r.panels}`, r.terminals && `터미널 ${r.terminals}`].filter(Boolean).join(', ') || '연결된 화면 없음'}${r.phone ? '  Remote Control' : ''}  ${r.cwd}`);
-		if (!all.length) console.log('실행 중인 대화가 없습니다.');
+		const moved = require('./tmux.js').handed();
+		for (const r of moved) console.log(`${r.sid}  ${r.status === 'waiting' ? '승인 대기' : r.status === 'idle' ? '쉬는 중' : '작업 중'}  tmux  ${r.cwd}`);
+		if (!all.length && !moved.length) console.log('실행 중인 대화가 없습니다.');
 	} else if (mode === 'stop') {
 		for (const r of list()) if (arg === '--all' || (arg && r.sid.startsWith(arg))) console.log(r.sid, (await stop(r.sid)) ? '종료' : '종료 실패');
-	} else if (mode === 'attach' || mode === 'new') await require('./terminal.js').main(mode, arg, { RUN, DIR, CLAUDE_HOME, connect, list, openedOutside, parse, readJson, sleep });
+	} else if (mode === 'attach' || mode === 'new') await require('./terminal.js').main(mode, arg, { RUN, DIR, CLAUDE_HOME, connect, list, parse, readJson, sleep });
 	else if (mode) await wrapper(process.argv.slice(2));
-	else console.log('사용법: claude-relay attach [id]   VS Code 와 같은 대화를 터미널에서 함께 보기\n        claude-relay new           터미널에서 새 대화 시작\n        claude-relay list\n        claude-relay doctor [--json]   설치 전 점검 (읽기만 함)\n        claude-relay stop <id 앞부분> | --all\nVS Code 설정 claudeCode.claudeProcessWrapper 에 이 파일의 절대 경로를 넣으세요.');
+	else console.log('사용법: claude-relay claude [인자]  공식 claude 를 연다. VS Code 에서 열린 대화면 넘겨받는다\n        claude-relay attach [id]   VS Code 와 같은 대화를 터미널에서 함께 보기\n        claude-relay new           터미널에서 새 대화 시작\n        claude-relay list\n        claude-relay doctor [--json]   설치 전 점검 (읽기만 함)\n        claude-relay stop <id 앞부분> | --all\nVS Code 설정 claudeCode.claudeProcessWrapper 에 이 파일의 절대 경로를 넣으세요.');
 })().catch((e) => { console.error(`claude-relay: ${e.stack}`); process.exit(1); });

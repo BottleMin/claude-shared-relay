@@ -23,7 +23,7 @@ const isOn = () => wrapper() === BIN;
 
 function install(ctx) {
 	fs.mkdirSync(APP, { recursive: true, mode: 0o700 });
-	for (const n of ['relay.js', 'terminal.js', 'doctor.js', 'claude-relay']) {
+	for (const n of ['relay.js', 'terminal.js', 'tmux.js', 'switch.js', 'doctor.js', 'claude-relay']) {
 		const to = path.join(APP, n), tmp = `${to}.${process.pid}.tmp`;
 		fs.copyFileSync(ctx.asAbsolutePath(path.join('relay', n)), tmp);
 		fs.chmodSync(tmp, n === 'claude-relay' ? 0o755 : 0o644);
