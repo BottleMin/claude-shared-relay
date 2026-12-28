@@ -1,0 +1,200 @@
+{
+  "name": "claude-shared-relay",
+  "displayName": "Claude Shared Relay (Unofficial)",
+  "description": "Keep Claude Code conversations running after VS Code closes, and share one live conversation between the official extension and a terminal. Not affiliated with Anthropic.",
+  "version": "0.4.0",
+  "publisher": "bottlemin",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BottleMin/claude-shared-relay.git"
+  },
+  "bugs": {
+    "url": "https://github.com/BottleMin/claude-shared-relay/issues"
+  },
+  "homepage": "https://github.com/BottleMin/claude-shared-relay#readme",
+  "engines": {
+    "vscode": "^1.94.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "activationEvents": [
+    "*"
+  ],
+  "main": "./extension.js",
+  "scripts": {
+    "test": "node test/run.mjs",
+    "package": "mkdir -p dist && npx --yes @vscode/vsce package --no-dependencies --allow-star-activation -o dist/claude-shared-relay.vsix && sha256sum dist/claude-shared-relay.vsix > SHA256SUMS",
+    "check-dist": "sh test/check-dist.sh"
+  },
+  "icon": "media/icon.png",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "claudeRelay",
+          "title": "Claude Relay",
+          "icon": "media/relay.svg"
+        }
+      ]
+    },
+    "views": {
+      "claudeRelay": [
+        {
+          "id": "claudeRelay.chats",
+          "name": "실행 중인 대화"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "claudeRelay.chats",
+        "when": "!claudeRelay.on",
+        "contents": "Relay가 꺼져 있습니다.\n켜면 VS Code를 닫아도 이 서버에서 Claude 대화가 계속 돕니다.\n[켜기](command:claudeRelay.enable)"
+      },
+      {
+        "view": "claudeRelay.chats",
+        "when": "claudeRelay.on",
+        "contents": "실행 중인 대화가 없습니다. Claude에서 대화를 열면 여기에 나타납니다.\n[Claude에서 새 대화](command:claude-vscode.editor.open)\n[터미널에서 새 대화](command:claudeRelay.newInTerminal)"
+      }
+    ],
+    "commands": [
+      {
+        "command": "claudeRelay.enable",
+        "title": "켜기",
+        "category": "Claude Relay"
+      },
+      {
+        "command": "claudeRelay.disable",
+        "title": "끄기",
+        "category": "Claude Relay"
+      },
+      {
+        "command": "claudeRelay.newInTerminal",
+        "title": "터미널에서 새 대화",
+        "category": "Claude Relay",
+        "icon": "$(add)"
+      },
+      {
+        "command": "claudeRelay.refresh",
+        "title": "새로 고침",
+        "category": "Claude Relay",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "claudeRelay.attach",
+        "title": "터미널에서 함께 열기",
+        "category": "Claude Relay",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "claudeRelay.open",
+        "title": "Claude 확장에서 열기",
+        "category": "Claude Relay",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "claudeRelay.stop",
+        "title": "대화 종료",
+        "category": "Claude Relay",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "claudeRelay.stopAll",
+        "title": "모든 대화 종료",
+        "category": "Claude Relay"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "claudeRelay.newInTerminal",
+          "when": "view == claudeRelay.chats && claudeRelay.on",
+          "group": "navigation@1"
+        },
+        {
+          "command": "claudeRelay.refresh",
+          "when": "view == claudeRelay.chats",
+          "group": "navigation@2"
+        },
+        {
+          "command": "claudeRelay.stopAll",
+          "when": "view == claudeRelay.chats",
+          "group": "1@1"
+        },
+        {
+          "command": "claudeRelay.enable",
+          "when": "view == claudeRelay.chats && !claudeRelay.on",
+          "group": "2@1"
+        },
+        {
+          "command": "claudeRelay.disable",
+          "when": "view == claudeRelay.chats && claudeRelay.on",
+          "group": "2@1"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "claudeRelay.attach",
+          "when": "viewItem == chat",
+          "group": "inline@1"
+        },
+        {
+          "command": "claudeRelay.stop",
+          "when": "viewItem == chat",
+          "group": "inline@2"
+        },
+        {
+          "command": "claudeRelay.open",
+          "when": "viewItem == chat",
+          "group": "1@1"
+        },
+        {
+          "command": "claudeRelay.attach",
+          "when": "viewItem == chat",
+          "group": "1@2"
+        },
+        {
+          "command": "claudeRelay.stop",
+          "when": "viewItem == chat",
+          "group": "2@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "claudeRelay.enable",
+          "when": "!claudeRelay.on"
+        },
+        {
+          "command": "claudeRelay.disable",
+          "when": "claudeRelay.on"
+        },
+        {
+          "command": "claudeRelay.stop",
+          "when": "false"
+        },
+        {
+          "command": "claudeRelay.open",
+          "when": "false"
+        }
+      ]
+    }
+  },
+  "keywords": [
+    "claude code",
+    "remote",
+    "ssh",
+    "daemon",
+    "terminal"
+  ]
+}

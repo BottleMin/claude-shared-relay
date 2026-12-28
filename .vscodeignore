@@ -1,0 +1,10 @@
+.github/**
+test/**
+dist/**
+docs/**
+AI_PROMPT.md
+README.ko.md
+SHA256SUMS
+.gitignore
+.vscodeignore
+node_modules/**

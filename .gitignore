@@ -1,0 +1,4 @@
+node_modules/
+*.vsix
+!dist/claude-shared-relay.vsix
+*.log
